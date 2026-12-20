@@ -104,6 +104,9 @@ if ($action == 'update') {
 	if (GETPOSTISSET('MEMBER_SEARCH_MEMBER_PUBLIC_FORM_CREATE')) {
 		$res = dolibarr_set_const($db, "MEMBER_SEARCH_MEMBER_PUBLIC_FORM_CREATE", GETPOST('MEMBER_SEARCH_MEMBER_PUBLIC_FORM_CREATE') == 'yes' ? 1 : 0, 'chaine', 0, '', $conf->entity);
 	}
+	if (GETPOSTISSET('MEMBER_NEWFORM_EMAILVALIDATION')) {
+		$res = dolibarr_set_const($db, "MEMBER_NEWFORM_EMAILVALIDATION", GETPOST('MEMBER_NEWFORM_EMAILVALIDATION') == 'yes' ? 1 : 0, 'chaine', 0, '', $conf->entity);
+	}
 
 	if (!($res > 0)) {
 		$error++;
@@ -313,6 +316,13 @@ if (getDolGlobalString('MEMBER_ENABLE_PUBLIC')) {
 	print $form->textwithpicto($langs->trans("MEMBER_SEARCH_MEMBER_PUBLIC_FORM_CREATE"), $langs->trans("MEMBER_SEARCH_MEMBER_PUBLIC_FORM_CREATEDesc"));
 	print '</td><td>';
 	print $form->selectyesno("MEMBER_SEARCH_MEMBER_PUBLIC_FORM_CREATE", getDolGlobalInt("MEMBER_SEARCH_MEMBER_PUBLIC_FORM_CREATE")); // Reverse the logic "hide -> show" for retrocompatibility
+	print "</td></tr>\n";
+
+	// Email validation on public subscription form
+	print '<tr class="oddeven" id="tremailvalidation"><td>';
+	print $form->textwithpicto($langs->trans("MEMBER_NEWFORM_EMAILVALIDATION"), $langs->trans("MEMBER_NEWFORM_EMAILVALIDATIONDesc"));
+	print '</td><td>';
+	print $form->selectyesno("MEMBER_NEWFORM_EMAILVALIDATION", getDolGlobalInt("MEMBER_NEWFORM_EMAILVALIDATION"));
 	print "</td></tr>\n";
 
 	print '</table>';
