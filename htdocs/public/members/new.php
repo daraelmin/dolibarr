@@ -212,6 +212,50 @@ function llxFooterVierge()  // @phan-suppress-current-line PhanRedefineFunction
 	print "</html>\n";
 }
 
+/**
+ * Check a signed email validation token and return the email it carries.
+ *
+ * Token payload is "entity|expiry|email" (email in clear, accepted risk: the signature gives
+ * integrity, not confidentiality). Signature is dol_hash(secret + payload, 'sha256') with
+ * secret = $conf->file->instance_unique_id. Nothing is stored: the token is stateless.
+ *
+ * @param 	string		$emailtoken		Payload "entity|expiry|email" received from the visitor
+ * @param 	string		$emailsig		Signature received from the visitor
+ * @param 	int			$entity			Entity of the current page
+ * @param 	string		$emailtocompare	Email to compare with the one inside the token (case insensitive), '' to skip the comparison
+ * @return 	string|false				Email inside the token if valid, else false
+ */
+function memberEmailValidationTokenCheck($emailtoken, $emailsig, $entity, $emailtocompare = '')
+{
+	global $conf;
+
+	if (empty($conf->file->instance_unique_id) || $emailtoken === '' || $emailsig === '') {
+		return false;
+	}
+
+	// Constant time comparison of the signature (dol_verifyHash uses hash_equals internally)
+	if (!dol_verifyHash($conf->file->instance_unique_id.$emailtoken, (string) $emailsig, 'sha256')) {
+		return false;
+	}
+
+	$parts = explode('|', (string) $emailtoken);
+	if (count($parts) != 3) {
+		return false;
+	}
+	$tokenentity = (int) $parts[0];
+	$expiry = $parts[1];
+	$emailintoken = $parts[2];
+
+	if ($tokenentity !== (int) $entity || !ctype_digit($expiry) || (int) $expiry <= dol_now()) {
+		return false;
+	}
+	if ($emailtocompare !== '' && dol_strtolower($emailtocompare) !== dol_strtolower($emailintoken)) {
+		return false;
+	}
+
+	return $emailintoken;
+}
+
 
 //var_dump(GETPOST('firstname')); exit;
 
@@ -224,6 +268,73 @@ $parameters = array();
 $reshook = $hookmanager->executeHooks('doActions', $parameters, $object, $action);
 if ($reshook < 0) {
 	setEventMessages($hookmanager->error, $hookmanager->errors, 'errors');
+}
+
+// Action to request an email validation link (only when MEMBER_NEWFORM_EMAILVALIDATION is enabled).
+// The visitor always gets the same neutral answer and nothing is recorded (no token stored anywhere).
+if (empty($reshook) && $action == 'requestemail' && getDolGlobalInt('MEMBER_NEWFORM_EMAILVALIDATION')) {
+	// Entity used to sign the link is the one of the loaded page configuration, never a posted value
+	$entity = (int) $conf->entity;
+	$email = preg_replace('/\s+/', '', GETPOST('member_email', 'aZ09arobase'));
+	$sendlink = isValidEmail($email);
+
+	// Check Captcha code if is enabled. Fail-closed: no handler or bad code = no email sent.
+	if ($sendlink && getDolGlobalString('MAIN_SECURITY_ENABLECAPTCHA_MEMBER')) {
+		if (!is_object($captchaobj)) {
+			dol_syslog("public/members/new.php: captcha is enabled but no handler is available, validation email not sent", LOG_WARNING);
+			$sendlink = false;
+		} else {
+			$sendlink = (bool) $captchaobj->validateCodeAfterLoginSubmit();
+		}
+	}
+
+	if ($sendlink && empty($conf->file->instance_unique_id)) {
+		// Without instance secret we can't sign a link, so no link is emitted
+		dol_syslog("public/members/new.php: conf->file->instance_unique_id is empty, no email validation link emitted", LOG_ERR);
+		$sendlink = false;
+	}
+
+	if ($sendlink) {
+		$expiry = dol_now() + 3600;	// Link valid 1 hour max
+		$payload = ((int) $entity).'|'.$expiry.'|'.$email;
+		$emailsig = dol_hash($conf->file->instance_unique_id.$payload, 'sha256');
+		// Email is in clear into the url (accepted risk: the signature gives integrity, not confidentiality)
+		$url = DOL_URL_ROOT.'/public/members/new.php?action=create&entity='.((int) $entity).'&member_email='.urlencode($email).'&emailtoken='.urlencode($payload).'&emailsig='.$emailsig;
+
+		require_once DOL_DOCUMENT_ROOT.'/core/class/CMailFile.class.php';
+		$email_from = getDolGlobalString('ADHERENT_MAIL_FROM', getDolGlobalString('MAIN_MAIL_EMAIL_FROM', $conf->email_from));
+		$subject = $langs->trans('MemberEmailValidationSubject');
+		$msg = str_replace('__URL__', $url, $langs->transnoentitiesnoconv('MemberEmailValidationBody'));
+		$mailfile = new CMailFile($subject, $email, $email_from, $msg, array(), array(), array(), "", "", 0, -1);
+		if (!$mailfile->sendfile()) {
+			dol_syslog("public/members/new.php: failed to send the email validation link", LOG_ERR);
+		}
+	}
+
+	// Neutral answer, identical in all cases (known/unknown email, link sent or not)
+	llxHeaderVierge($langs->trans("NewMemberForm"));
+	print '<br><br>';
+	print '<div class="center">';
+	print $langs->trans("MemberEmailValidationSent");
+	print '</div>';
+	llxFooterVierge();
+	$db->close();
+	exit;
+}
+
+// When email validation is enabled, the final submit (action 'add') must carry a valid signed email
+// token and the posted email must be the one inside the token (case insensitive comparison)
+if (empty($reshook) && $action == 'add' && getDolGlobalInt('MEMBER_NEWFORM_EMAILVALIDATION')) {
+	// Entity compared with the one inside the token is the one of the loaded page configuration, never a posted value
+	$entity = (int) $conf->entity;
+	$emailfromtoken = memberEmailValidationTokenCheck(GETPOST('emailtoken', 'alpha'), GETPOST('emailsig', 'aZ09'), $entity, preg_replace('/\s+/', '', GETPOST('member_email', 'aZ09arobase')));
+	if ($emailfromtoken === false) {
+		$error++;
+		$langs->load("errors");
+		$errmsg .= $langs->trans("MemberEmailLinkInvalid")."<br>\n";
+		$action = 'create';	// Stop the add workflow, no member is created
+		dol_syslog("public/members/new.php: add action rejected, email validation token missing, invalid or expired", LOG_NOTICE);
+	}
 }
 
 // Verify if we can find member
@@ -664,6 +775,26 @@ $formcompany = new FormCompany($db);
 $adht = new AdherentType($db);
 $extrafields->fetch_name_optionals_label($object->table_element); // fetch optionals attributes and labels
 
+// Email validation workflow (MEMBER_NEWFORM_EMAILVALIDATION): opening the signed link only
+// pre-fills the form (no side effect), the final POST (action 'add') is the only proof of possession.
+$emailvalidationenabled = getDolGlobalInt('MEMBER_NEWFORM_EMAILVALIDATION');
+$emailtoken = '';
+$emailsig = '';
+$emailfromtoken = '';
+if ($emailvalidationenabled && $action != 'added') {
+	$emailtoken = GETPOST('emailtoken', 'alpha');
+	$emailsig = GETPOST('emailsig', 'aZ09');
+	if ($emailtoken !== '') {
+		$checkedemail = memberEmailValidationTokenCheck($emailtoken, $emailsig, $entity);
+		if ($checkedemail !== false) {
+			$emailfromtoken = $checkedemail;
+		} else {
+			$emailtoken = '';
+			$emailsig = '';
+		}
+	}
+}
+
 
 llxHeaderVierge($langs->trans("NewSubscription"));
 
@@ -686,6 +817,33 @@ print '<br>';
 dol_htmloutput_errors($errmsg);
 dol_htmloutput_events();
 
+// Step 1 of the email validation workflow: ask for the email address to send the signed link to
+if ($emailvalidationenabled && $action != 'added' && $emailfromtoken === '') {
+	print '<form action="'.$_SERVER["PHP_SELF"].'" method="POST" name="newmemberemail" id="newmemberemail">'."\n";
+	print '<input type="hidden" name="token" value="'.newToken().'" />';
+	print '<input type="hidden" name="entity" value="'.$entity.'" />';
+	print '<input type="hidden" name="action" value="requestemail" />';
+	print '<table class="border" summary="form to request an email validation link" id="tableemailvalidation">'."\n";
+	print '<tr><td class="fieldrequired titlefieldmiddle">'.$langs->trans("MemberEmailValidationEmailLabel").'</td><td>';
+	print img_picto('', 'object_email').' <input type="text" name="member_email" class="minwidth150 maxwidth300 widthcentpercentminusx" maxlength="255" value="'.dol_escape_htmltag(GETPOST('member_email', "aZ09arobase")).'" spellcheck="false">';
+	print '</td></tr>'."\n";
+	// Display Captcha code if is enabled
+	if (getDolGlobalString('MAIN_SECURITY_ENABLECAPTCHA_MEMBER') && is_object($captchaobj)) {
+		print '<tr><td><label><span class="fieldrequired">'.$langs->trans("SecurityCode").'</span></label></td><td><br>';
+		print $captchaobj->getCaptchaCodeForForm('');
+		print '<br></td></tr>';
+	}
+	print "</table>\n";
+	print '<div class="center">';
+	print '<input type="submit" value="'.$langs->trans("MemberEmailValidationSubmit").'" id="submitrequestemail" class="button">';
+	print '</div>';
+	print "</form>\n";
+	print '</div></div>';
+	llxFooterVierge();
+	$db->close();
+	exit;
+}
+
 if ($action == "subscription") {
 	$urltocall = DOL_URL_ROOT.'/public/payment/newpayment.php?source=member&ref='.$object->id;
 	print $form->formconfirm($urltocall, $langs->trans("CorrespondingMemberFound"), $langs->trans("CorrespondingMemberFoundQuestion"), "confirm_subscription", '', 'no', 1);
@@ -696,6 +854,11 @@ print '<form action="'.$_SERVER["PHP_SELF"].'" method="POST" name="newmember" id
 print '<input type="hidden" name="token" value="'.newToken().'" />';
 print '<input type="hidden" name="entity" value="'.$entity.'" />';
 print '<input type="hidden" name="page_y" value="" />';
+if ($emailfromtoken !== '') {
+	// Forward the signed token to the final submit
+	print '<input type="hidden" name="emailtoken" value="'.dol_escape_htmltag($emailtoken).'" />';
+	print '<input type="hidden" name="emailsig" value="'.dol_escape_htmltag($emailsig).'" />';
+}
 
 if (getDolGlobalString('MEMBER_SKIP_TABLE') || getDolGlobalString('MEMBER_NEWFORM_FORCETYPE') || in_array($action, array('create', 'subscription'))) {
 	if ($action == 'subscription') {
@@ -889,7 +1052,12 @@ if (getDolGlobalString('MEMBER_SKIP_TABLE') || getDolGlobalString('MEMBER_NEWFOR
 
 	// EMail
 	print '<tr><td>'.(getDolGlobalString('ADHERENT_MAIL_REQUIRED') ? '<span class="fieldrequired">' : '').$langs->trans("EMail").(getDolGlobalString('ADHERENT_MAIL_REQUIRED') ? '</span>' : '').'</td>';
-	print '<td>'.img_picto('', 'object_email').' <input type="text" name="member_email" class="minwidth150 maxwidth300 widthcentpercentminusx" maxlength="255" value="'.dol_escape_htmltag(GETPOST('member_email', "aZ09arobase")).'" spellcheck="false"></td></tr>'."\n";
+	if ($emailfromtoken !== '') {
+		// Email confirmed by the signed link: the field is locked
+		print '<td>'.img_picto('', 'object_email').' <input type="text" name="member_email" class="minwidth150 maxwidth300 widthcentpercentminusx" maxlength="255" value="'.dol_escape_htmltag($emailfromtoken).'" readonly="readonly" spellcheck="false"></td></tr>'."\n";
+	} else {
+		print '<td>'.img_picto('', 'object_email').' <input type="text" name="member_email" class="minwidth150 maxwidth300 widthcentpercentminusx" maxlength="255" value="'.dol_escape_htmltag(GETPOST('member_email', "aZ09arobase")).'" spellcheck="false"></td></tr>'."\n";
+	}
 
 	// Login
 	if (!getDolGlobalString('ADHERENT_LOGIN_NOT_REQUIRED')) {
